@@ -11,11 +11,13 @@ import Foundation
 class ClaudeResponseExtractor {
     var pollTimer: Timer?
     var onResponseExtracted: ((String) -> Void)?
+    var onTimeout: (() -> Void)?
     var attemptCount = 0
-    let maxAttempts = 60 // Try for 60 seconds
+    let maxAttempts = 90 // Increased to 90 seconds
 
-    init(onResponseExtracted: @escaping (String) -> Void) {
+    init(onResponseExtracted: @escaping (String) -> Void, onTimeout: (() -> Void)? = nil) {
         self.onResponseExtracted = onResponseExtracted
+        self.onTimeout = onTimeout
     }
 
     func startMonitoring() {
@@ -38,8 +40,9 @@ class ClaudeResponseExtractor {
         attemptCount += 1
 
         if attemptCount > maxAttempts {
-            print("⏱️  Timeout: Claude didn't respond within 60 seconds")
+            print("⏱️  Timeout: Claude didn't respond within 90 seconds")
             stopMonitoring()
+            onTimeout?()
             return
         }
 
@@ -72,7 +75,98 @@ class ClaudeResponseExtractor {
         }
     }
 
+    private func getExtractionJavaScript() -> String {
+        return """
+            (function() {
+                const debug = {};
+                
+                // Helper to get text from an element
+                function getText(el) {
+                    if (!el) return '';
+                    return (el.innerText || el.textContent || '').trim();
+                }
+
+                // Check if Claude is still generating (stop button exists)
+                const stopSelectors = [
+                    '[data-testid="stop-button"]',
+                    'button[aria-label="Stop generating"]',
+                    '.stop-button' 
+                ];
+                
+                let foundStop = false;
+                for (let sel of stopSelectors) {
+                    if (document.querySelector(sel)) {
+                        foundStop = true;
+                        debug.stopButtonFound = sel;
+                        break;
+                    }
+                }
+                
+                if (foundStop) {
+                    return JSON.stringify({
+                        status: 'generating',
+                        debug: debug
+                    });
+                }
+
+                // Selectors for messages
+                let lastMessage = null;
+                
+                // Strategy 1: Look for specific assistant message containers
+                const assistantMessages = document.querySelectorAll('.font-claude-message');
+                debug.assistantMessageCount = assistantMessages.length;
+                
+                if (assistantMessages.length > 0) {
+                    lastMessage = assistantMessages[assistantMessages.length - 1];
+                }
+
+                // Strategy 2: Fallback to data-test-render-count
+                if (!lastMessage) {
+                    const renderCounts = document.querySelectorAll('[data-test-render-count]');
+                    debug.renderCountCount = renderCounts.length;
+                    
+                    if (renderCounts.length > 0) {
+                        lastMessage = renderCounts[renderCounts.length - 1];
+                    }
+                }
+
+                if (!lastMessage) {
+                    return JSON.stringify({
+                        status: 'no_message_found',
+                        debug: debug
+                    });
+                }
+
+                let text = getText(lastMessage);
+                debug.rawTextPreview = text.substring(0, 50);
+                
+                // CRITICAL: Filter out known spam/footer text
+                if (text.includes('במידה ונמחק') || text.includes('יוזר גיבוי')) {
+                    return JSON.stringify({
+                        status: 'spam_detected',
+                        debug: debug
+                    });
+                }
+                
+                // Filter out "Copy" or "Retry" if they were captured
+                text = text.replace(/Copy\\s*$/, '').replace(/Retry\\s*$/, '');
+                
+                return JSON.stringify({
+                    status: 'success',
+                    text: text,
+                    debug: debug
+                });
+            })();
+        """
+    }
+
     private func extractFromSafari() -> String? {
+        let jsScript = getExtractionJavaScript()
+        // Escape for AppleScript: first backslashes, then quotes
+        let escapedJsScript = jsScript
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        
         let script = """
         tell application "Safari"
             if (count of windows) is 0 then return ""
@@ -83,25 +177,7 @@ class ClaudeResponseExtractor {
             -- Check if we're on Claude.ai
             if currentURL does not contain "claude.ai" then return ""
 
-            -- Execute JavaScript to get the last assistant message
-            set jsScript to "
-                (function() {
-                    // Find all message divs (Claude's responses)
-                    const messages = document.querySelectorAll('[data-test-render-count]');
-                    if (messages.length === 0) return '';
-
-                    // Get the last message (most recent)
-                    const lastMessage = messages[messages.length - 1];
-
-                    // Check if Claude is still typing (loading indicator)
-                    const isTyping = document.querySelector('[data-testid=stop-button]');
-                    if (isTyping) return ''; // Still generating
-
-                    // Get the text content
-                    const textContent = lastMessage.innerText || lastMessage.textContent;
-                    return textContent.trim();
-                })();
-            "
+            set jsScript to "\(escapedJsScript)"
 
             set responseText to do JavaScript jsScript in currentTab
 
@@ -113,6 +189,12 @@ class ClaudeResponseExtractor {
     }
 
     private func extractFromChrome() -> String? {
+        let jsScript = getExtractionJavaScript()
+        // Escape for AppleScript: first backslashes, then quotes
+        let escapedJsScript = jsScript
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        
         let script = """
         tell application "Google Chrome"
             if (count of windows) is 0 then return ""
@@ -123,24 +205,7 @@ class ClaudeResponseExtractor {
             -- Check if we're on Claude.ai
             if currentURL does not contain "claude.ai" then return ""
 
-            -- Execute JavaScript to get the last assistant message
-            set jsScript to "
-                (function() {
-                    // Find all message divs
-                    const messages = document.querySelectorAll('[data-test-render-count]');
-                    if (messages.length === 0) return '';
-
-                    // Get the last message
-                    const lastMessage = messages[messages.length - 1];
-
-                    // Check if still typing
-                    const isTyping = document.querySelector('[data-testid=stop-button]');
-                    if (isTyping) return '';
-
-                    const textContent = lastMessage.innerText || lastMessage.textContent;
-                    return textContent.trim();
-                })();
-            "
+            set jsScript to "\(escapedJsScript)"
 
             set responseText to execute currentTab javascript jsScript
 
@@ -169,34 +234,65 @@ class ClaudeResponseExtractor {
         end tell
         """
 
-        return executeAppleScript(script)
+        // For Desktop, we can't use the JSON approach easily, so we keep the old logic but wrap it
+        // This might need future improvement if Desktop is the issue
+        if let result = executeAppleScript(script, isJSON: false) {
+             return result
+        }
+        return nil
     }
 
-    private func executeAppleScript(_ script: String) -> String? {
+    private func executeAppleScript(_ script: String, isJSON: Bool = true) -> String? {
         var error: NSDictionary?
         let appleScript = NSAppleScript(source: script)
         let output = appleScript?.executeAndReturnError(&error)
 
         if error != nil {
-            // Silently fail - this is expected when checking multiple browsers
             return nil
         }
 
         guard let stringValue = output?.stringValue, !stringValue.isEmpty else {
             return nil
         }
-
-        // Filter out our own request
-        if stringValue.contains("You are an expert prompt engineer") {
-            return nil
+        
+        if !isJSON {
+            // Legacy/Desktop path
+            if stringValue.contains("You are an expert prompt engineer") { return nil }
+            if stringValue == "Copy" || stringValue == "Retry" { return nil }
+            if stringValue.count < 10 { return nil }
+            return stringValue
         }
 
-        // Must be substantial (more than 50 characters)
-        if stringValue.count < 50 {
+        // Parse JSON response
+        guard let data = stringValue.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let status = json["status"] as? String else {
+            print("⚠️ Failed to parse JS response: \(stringValue.prefix(100))")
             return nil
         }
-
-        return stringValue
+        
+        // Log debug info occasionally
+        if attemptCount % 10 == 0 {
+            if let debug = json["debug"] as? [String: Any] {
+                print("🐛 Debug Info (Attempt \(attemptCount)): \(debug)")
+            }
+        }
+        
+        if status == "success", let text = json["text"] as? String {
+            // Final sanity checks
+            if text.contains("You are an expert prompt engineer") { return nil }
+            if text.count < 10 { return nil }
+            return text
+        } else if status == "generating" {
+            // Still generating
+            return nil
+        } else if status == "spam_detected" {
+            print("⚠️ Spam detected and ignored")
+            return nil
+        } else {
+            // No message found or other error
+            return nil
+        }
     }
 
     deinit {

@@ -22,6 +22,7 @@
 		A2000005000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A2000006000000000000001 /* ClaudeResponseExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeResponseExtractor.swift; sourceTree = "<group>"; };
 		A3000001000000000000001 /* ClaudePromptRefiner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClaudePromptRefiner.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B641B88B2ECDC85F00CB450E /* FIXES_APPLIED.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = FIXES_APPLIED.md; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -45,6 +46,7 @@
 				A2000004000000000000001 /* SettingsView.swift */,
 				A2000005000000000000001 /* Info.plist */,
 				A6000001000000000000001 /* Products */,
+				B641B88B2ECDC85F00CB450E /* FIXES_APPLIED.md */,
 			);
 			sourceTree = "<group>";
 		};

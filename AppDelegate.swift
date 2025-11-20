@@ -21,6 +21,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Request notification permissions
         requestNotificationPermissions()
         
+        // Check and request Accessibility permissions - PROMPT if not granted
+        let hasAccessibility = checkAccessibilityPermissions()
+        if !hasAccessibility {
+            promptForAccessibilityPermissions()
+        }
+        
         // Create menu bar item
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
@@ -46,10 +52,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "Refine Prompt (⌘⇧P)", action: #selector(refinePrompt), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
 
-        let statusItem = NSMenuItem(title: isWaitingForResponse ? "⏳ Waiting for Claude..." : "Ready", action: nil, keyEquivalent: "")
+        let statusItem = NSMenuItem(title: isWaitingForResponse ? "⏳ Waiting for Claude..." : "✅ Ready", action: nil, keyEquivalent: "")
         statusItem.tag = 100
         menu.addItem(statusItem)
 
+        menu.addItem(NSMenuItem.separator())
+        
+        // Add permissions status item
+        let hasAccessibility = AXIsProcessTrusted()
+        let permissionStatus = hasAccessibility ? "✅ Permissions: Granted" : "⚠️ Permissions: Required"
+        let permissionItem = NSMenuItem(title: permissionStatus, action: hasAccessibility ? nil : #selector(openAccessibilityPreferences), keyEquivalent: "")
+        menu.addItem(permissionItem)
+        
+        // Add restart option if permissions are not granted
+        if !hasAccessibility {
+            let restartItem = NSMenuItem(title: "🔄 Restart App", action: #selector(restartAppMenuItem), keyEquivalent: "r")
+            menu.addItem(restartItem)
+        }
+        
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
@@ -81,61 +101,126 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func refinePrompt() {
         print("\n🔥 Hotkey triggered!")
 
-        // Get the currently active app (before we activate our app)
-        targetApp = NSWorkspace.shared.frontmostApplication
-
-        // Get selected text
-        guard let selectedText = getSelectedText() else {
-            showNotification(title: "No Text Selected", body: "Please select some text first")
+        // Check accessibility permissions - BLOCK if not granted
+        let hasPermission = checkAccessibilityPermissions()
+        if !hasPermission {
+            print("❌ Accessibility permissions required!")
+            showNotification(title: "Permission Required", body: "Please grant Accessibility permissions in System Settings")
+            
+            // Show alert and open settings
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "Accessibility Permission Required"
+                alert.informativeText = "Claude Prompt Refiner needs Accessibility permissions to capture selected text and simulate keyboard shortcuts.\n\nAfter granting permissions in System Settings, you MUST restart the app."
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Open Settings")
+                alert.addButton(withTitle: "Cancel")
+                
+                if alert.runModal() == .alertFirstButtonReturn {
+                    self.openAccessibilityPreferences()
+                    
+                    // Start monitoring for permission changes
+                    self.startPermissionMonitoring()
+                }
+            }
             return
         }
 
-        print("📝 Selected text: \(selectedText.prefix(50))...")
+        // Get the currently active app (before we activate our app)
+        targetApp = NSWorkspace.shared.frontmostApplication
 
-        // Store original pasteboard content
-        originalPasteboardContent = NSPasteboard.general.string(forType: .string)
+        // Get selected text asynchronously
+        getSelectedText { [weak self] selectedText in
+            guard let self = self else { return }
+            
+            guard let selectedText = selectedText else {
+                self.showNotification(title: "No Text Selected", body: "Please select some text first")
+                return
+            }
 
-        // Create the prompt refinement request
-        let promptRequest = """
-        You are an expert prompt engineer. Refine and improve the following prompt to make it clearer, more specific, and more effective. Return ONLY the refined prompt without any explanations or meta-commentary.
+            print("📝 Selected text: \(selectedText.prefix(50))...")
 
-        Original prompt:
-        \(selectedText)
-        """
+            // Store original pasteboard content
+            self.originalPasteboardContent = NSPasteboard.general.string(forType: .string)
 
-        // Copy to clipboard
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(promptRequest, forType: .string)
+            // Create the prompt refinement request
+            let promptRequest = """
+            You are an expert prompt engineer. Refine and improve the following prompt to make it clearer, more specific, and more effective. Return ONLY the refined prompt without any explanations or meta-commentary.
 
-        // Open Claude
-        openClaude(withMessage: promptRequest)
+            Original prompt:
+            \(selectedText)
+            """
 
-        // Start waiting for response
-        isWaitingForResponse = true
-        updateMenuStatus()
+            // Copy to clipboard
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(promptRequest, forType: .string)
 
-        showNotification(title: "Sent to Claude", body: "Waiting for response...")
+            // Open Claude
+            self.openClaude(withMessage: promptRequest)
 
-        print("⏳ Waiting for Claude's response...")
+            // Start waiting for response
+            self.isWaitingForResponse = true
+            self.updateMenuStatus()
 
-        // Start automatic response extraction
-        responseExtractor = ClaudeResponseExtractor { [weak self] extractedResponse in
-            self?.handleExtractedResponse(extractedResponse)
-        }
+            self.showNotification(title: "Sent to Claude", body: "Waiting for response...")
 
-        // Wait a bit for Claude to load, then start monitoring
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-            self.responseExtractor?.startMonitoring()
+            print("⏳ Waiting for Claude's response...")
+
+            // Start automatic response extraction
+            self.responseExtractor = ClaudeResponseExtractor(
+                onResponseExtracted: { [weak self] extractedResponse in
+                    self?.handleExtractedResponse(extractedResponse)
+                },
+                onTimeout: { [weak self] in
+                    self?.handleTimeout()
+                }
+            )
+
+            // Wait a bit for Claude to load, then start monitoring
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                self.responseExtractor?.startMonitoring()
+            }
         }
     }
 
-    func getSelectedText() -> String? {
-        // Save current clipboard
-        let savedClipboard = NSPasteboard.general.string(forType: .string)
+    func getSelectedText(completion: @escaping (String?) -> Void) {
+        print("📋 Attempting to capture selected text via AppleScript...")
 
-        // Simulate Cmd+C to copy selected text
+        // Try AppleScript approach first (more reliable, no permission issues)
+        // Added 'launch' to ensure System Events is running to avoid FSFindFolder errors
+        let script = """
+        tell application "System Events"
+            if not (exists process "System Events") then launch
+            keystroke "c" using command down
+        end tell
+
+        delay 0.2
+
+        return the clipboard
+        """
+
+        var error: NSDictionary?
+        if let appleScript = NSAppleScript(source: script) {
+            let output = appleScript.executeAndReturnError(&error)
+
+            if error == nil, let result = output.stringValue, !result.isEmpty {
+                print("✅ Captured text via AppleScript: \(result.prefix(50))...")
+                completion(result)
+                return
+            } else if let err = error {
+                print("⚠️ AppleScript error: \(err)")
+            }
+        }
+
+        print("⚠️  AppleScript method failed, trying CGEvent fallback...")
+
+        // Fallback to CGEvent method
+        let savedClipboard = NSPasteboard.general.string(forType: .string)
+        let savedChangeCount = NSPasteboard.general.changeCount
+
         let source = CGEventSource(stateID: .hidSystemState)
+        print("📋 Simulating ⌘C keystroke...")
 
         let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true) // Cmd
         let cDown = CGEvent(keyboardEventSource: source, virtualKey: 0x08, keyDown: true)   // C
@@ -145,23 +230,64 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         cmdDown?.flags = .maskCommand
         cDown?.flags = .maskCommand
         cUp?.flags = .maskCommand
-
+        
         cmdDown?.post(tap: .cghidEventTap)
         cDown?.post(tap: .cghidEventTap)
         cUp?.post(tap: .cghidEventTap)
         cmdUp?.post(tap: .cghidEventTap)
 
-        // Wait a bit for clipboard to update
-        Thread.sleep(forTimeInterval: 0.1)
+        // Wait for clipboard to update (increased from 0.1 to 0.3 seconds)
+        // Try multiple times with exponential backoff
+        var attempts = 0
+        let maxAttempts = 5
+        
+        func checkClipboard() {
+            attempts += 1
+            print("📋 Attempt \(attempts)/\(maxAttempts)...")
 
-        let selectedText = NSPasteboard.general.string(forType: .string)
+            let currentChangeCount = NSPasteboard.general.changeCount
+            let selectedText = NSPasteboard.general.string(forType: .string)
+            print("📋   Change count: \(currentChangeCount) (was: \(savedChangeCount))")
+            print("📋   Clipboard content: \(selectedText?.prefix(30) ?? "nil")")
 
-        // Restore original clipboard if nothing was selected
-        if selectedText == savedClipboard || selectedText?.isEmpty == true {
-            return nil
+            // Check if clipboard actually changed
+            if currentChangeCount > savedChangeCount,
+               let text = selectedText,
+               !text.isEmpty,
+               text != savedClipboard {
+                // Success! We got new text
+                print("✅ Successfully copied selected text after \(attempts) attempt(s)")
+                print("✅ Captured: \(text.prefix(100))")
+                completion(text)
+                return
+            }
+
+            print("📋   No change detected yet...")
+            
+            // If we haven't exceeded max attempts, try again
+            if attempts < maxAttempts {
+                let delay = 0.05 * Double(attempts) // 50ms, 100ms, 150ms, etc.
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    checkClipboard()
+                }
+            } else {
+                // Failed to get selected text
+                print("❌ Failed to copy selected text after \(maxAttempts) attempts")
+                
+                // Restore original clipboard
+                if let saved = savedClipboard {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(saved, forType: .string)
+                }
+                
+                completion(nil)
+            }
         }
-
-        return selectedText
+        
+        // Start checking after initial delay
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            checkClipboard()
+        }
     }
 
     func openClaude(withMessage message: String) {
@@ -173,6 +299,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Wait a bit then paste
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 self.pasteText()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.pressEnter()
+                }
             }
         } else {
             // Fallback to Claude web
@@ -184,6 +313,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Wait longer for browser to open
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self.pasteText()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.pressEnter()
+                }
             }
         }
     }
@@ -207,6 +339,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         cmdUp?.post(tap: .cghidEventTap)
     }
 
+    func pressEnter() {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let enterDown = CGEvent(keyboardEventSource: source, virtualKey: 0x24, keyDown: true)
+        let enterUp = CGEvent(keyboardEventSource: source, virtualKey: 0x24, keyDown: false)
+
+        enterDown?.post(tap: .cghidEventTap)
+        enterUp?.post(tap: .cghidEventTap)
+    }
+
     func handleExtractedResponse(_ response: String) {
         print("✅ Automatically extracted Claude's response!")
         print("📝 Response: \(response.prefix(100))...")
@@ -226,6 +367,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         showNotification(title: "✅ Refined Prompt Ready", body: "Copied to clipboard! Paste with ⌘V")
         print("📋 Refined prompt copied to clipboard!")
+    }
+    
+    func handleTimeout() {
+        print("⚠️ Response extraction timed out")
+        
+        isWaitingForResponse = false
+        updateMenuStatus()
+        
+        responseExtractor = nil
+        
+        showNotification(title: "⏱️ Timeout", body: "Claude didn't respond in time. Please check the browser.")
     }
 
     func handleClipboardChange(_ newContent: String) {
@@ -312,10 +464,144 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
+    
+    @discardableResult
+    func checkAccessibilityPermissions() -> Bool {
+        // Check without prompting - just get the actual status
+        let accessEnabled = AXIsProcessTrusted()
+
+        if accessEnabled {
+            print("✅ Accessibility permissions granted")
+        } else {
+            print("❌ Accessibility permissions NOT granted")
+        }
+
+        return accessEnabled
+    }
+    
+    func promptForAccessibilityPermissions() {
+        // Prompt user with options to check and potentially request permissions
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        let accessEnabled = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        
+        if !accessEnabled {
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "Accessibility Permission Required"
+                alert.informativeText = "Claude Prompt Refiner needs Accessibility permissions to:\n• Capture selected text\n• Simulate keyboard shortcuts\n• Paste refined prompts\n\nAfter granting permissions, you MUST restart the app for changes to take effect."
+                alert.alertStyle = .informational
+                alert.addButton(withTitle: "Open System Settings")
+                alert.addButton(withTitle: "I'll Do It Later")
+                
+                if alert.runModal() == .alertFirstButtonReturn {
+                    self.openAccessibilityPreferences()
+                    
+                    // Start monitoring for permission changes
+                    self.startPermissionMonitoring()
+                }
+            }
+        }
+    }
+    
+    func startPermissionMonitoring() {
+        // Check every 2 seconds if permissions were granted
+        Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
+            guard let self = self else {
+                timer.invalidate()
+                return
+            }
+            
+            // Check if permissions are now granted
+            if AXIsProcessTrusted() {
+                timer.invalidate()
+                
+                // Permissions granted! Prompt to restart
+                DispatchQueue.main.async {
+                    self.promptForRestart()
+                }
+            }
+        }
+    }
+    
+    func promptForRestart() {
+        let alert = NSAlert()
+        alert.messageText = "Permissions Granted!"
+        alert.informativeText = "Accessibility permissions have been granted. The app must be restarted for changes to take effect.\n\nWould you like to restart now?"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Restart Now")
+        alert.addButton(withTitle: "Restart Later")
+        
+        if alert.runModal() == .alertFirstButtonReturn {
+            restartApp()
+        }
+    }
+    
+    func restartApp() {
+        // Get the path to the app bundle
+        guard let bundlePath = Bundle.main.bundlePath as String? else {
+            print("❌ Could not get bundle path")
+            return
+        }
+        
+        // Use NSTask/Process to relaunch
+        let task = Process()
+        task.launchPath = "/usr/bin/open"
+        task.arguments = [bundlePath]
+        
+        // Launch and quit current instance
+        do {
+            try task.run()
+            
+            // Small delay to ensure the new instance starts
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                NSApplication.shared.terminate(self)
+            }
+        } catch {
+            print("❌ Failed to restart: \(error.localizedDescription)")
+        }
+    }
+    
+    @objc func openAccessibilityPreferences() {
+        // Try modern macOS 13+ URL first
+        if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+            print("🔓 Opening Accessibility settings...")
+            return
+        }
+        
+        // Fallback to older macOS URL
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+            print("🔓 Opening Accessibility settings...")
+            return
+        }
+        
+        // Last resort - just open Security & Privacy
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Security.prefPane"))
+        print("🔓 Opening Security & Privacy settings...")
+    }
 
     @objc func openSettings() {
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // Show a simple alert for now (you can create a proper settings window later)
+        let alert = NSAlert()
+        alert.messageText = "Settings"
+        alert.informativeText = "Settings window coming soon!\n\nCurrent features:\n• Hotkey: ⌘⇧P\n• Automatic response detection\n• Clipboard management"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+    
+    @objc func restartAppMenuItem() {
+        let alert = NSAlert()
+        alert.messageText = "Restart App"
+        alert.informativeText = "Are you sure you want to restart Claude Prompt Refiner?\n\nThis is useful after granting Accessibility permissions."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Restart")
+        alert.addButton(withTitle: "Cancel")
+        
+        if alert.runModal() == .alertFirstButtonReturn {
+            restartApp()
+        }
     }
 
     @objc func quit() {

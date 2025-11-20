@@ -1,0 +1,18 @@
+#!/bin/bash
+
+echo "🔧 Fixing Accessibility Permissions..."
+echo ""
+echo "Please do this manually:"
+echo "1. Open System Settings → Privacy & Security → Accessibility"
+echo "2. Find ClaudePromptRefiner"
+echo "3. TURN IT OFF (disable the toggle)"
+echo "4. Wait 2 seconds"
+echo "5. TURN IT BACK ON (enable the toggle)"
+echo "6. Close System Settings"
+echo ""
+echo "Then:"
+echo "7. Open Xcode"
+echo "8. Open ~/ClaudePromptRefiner/ClaudePromptRefiner.xcodeproj"
+echo "9. Press ⌘R to run"
+echo ""
+echo "This forces macOS to refresh the permission!"
